@@ -1,26 +1,5 @@
 import SwiftUI
 
-@main
-struct CzasUzyciaApp: App {
-    @StateObject private var store = UsageStore()
-    @Environment(\.scenePhase) private var scenePhase
-
-    var body: some Scene {
-        WindowGroup {
-            ContentView()
-                .environmentObject(store)
-        }
-        .onChange(of: scenePhase) { phase in
-            switch phase {
-            case .active:
-                store.resume()
-            default:
-                store.pause()
-            }
-        }
-    }
-}
-
 final class UsageStore: ObservableObject {
     @Published private(set) var now = Date()
     @Published private(set) var activeSeconds: TimeInterval = 0
@@ -86,7 +65,7 @@ final class UsageStore: ObservableObject {
         timer?.invalidate()
         ticks = 0
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            guard let self else { return }
+            guard let self = self else { return }
             self.now = Date()
             self.ticks += 1
             if self.ticks >= 30 {
@@ -178,7 +157,7 @@ struct TotalCell: View {
                 .minimumScaleFactor(0.4)
             Text(label)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundColor(.secondary)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 12)
@@ -219,20 +198,24 @@ struct UsageCard: View {
             TotalsGrid(interval: interval)
             Text(note)
                 .font(.footnote)
-                .foregroundStyle(.secondary)
+                .foregroundColor(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(16)
-        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16))
+        .background(
+            RoundedRectangle(cornerRadius: 16)
+                .fill(Color(UIColor.secondarySystemBackground))
+        )
     }
 }
 
 struct ContentView: View {
-    @EnvironmentObject var store: UsageStore
+    @StateObject private var store = UsageStore()
+    @Environment(\.scenePhase) private var scenePhase
     @State private var confirmReset = false
 
     var body: some View {
-        NavigationStack {
+        NavigationView {
             ScrollView {
                 VStack(spacing: 16) {
                     UsageCard(
@@ -250,20 +233,25 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Label("O pozostałych aplikacjach", systemImage: "info.circle")
                             .font(.headline)
-                        Text("iOS nie pozwala zwykłej aplikacji śledzić innych aplikacji. Pełne statystyki całego urządzenia (każda aplikacja osobno) są dostępne wyłącznie przez framework Screen Time (DeviceActivity i FamilyControls) i wymagają specjalnego uprawnienia przyznawanego przez Apple.")
+                        Text("iOS nie pozwala zwykłej aplikacji śledzić innych aplikacji. Pełne statystyki całego urządzenia są dostępne tylko przez framework Screen Time i wymagają specjalnego uprawnienia Apple.")
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundColor(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(16)
-                    .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16))
+                    .background(
+                        RoundedRectangle(cornerRadius: 16)
+                            .fill(Color(UIColor.secondarySystemBackground))
+                    )
                 }
                 .padding()
             }
             .navigationTitle("Czas użycia")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                Button("Reset") { confirmReset = true }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Reset") { confirmReset = true }
+                }
             }
             .confirmationDialog("Zresetować wszystkie liczniki?", isPresented: $confirmReset, titleVisibility: .visible) {
                 Button("Resetuj", role: .destructive) { store.resetAll() }
@@ -271,11 +259,14 @@ struct ContentView: View {
                 Text("Liczniki zaczną liczyć od nowa. Tej operacji nie można cofnąć.")
             }
         }
+        .navigationViewStyle(.stack)
         .onAppear { store.resume() }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                store.resume()
+            } else {
+                store.pause()
+            }
+        }
     }
-}
-
-#Preview {
-    ContentView()
-        .environmentObject(UsageStore())
 }
