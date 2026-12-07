@@ -1,9 +1,15 @@
 import SwiftUI
+import UIKit
+
+// MARK: - Store
 
 final class UsageStore: ObservableObject {
     @Published private(set) var now = Date()
     @Published private(set) var activeSeconds: TimeInterval = 0
     @Published private(set) var installDate: Date
+    @Published private(set) var dailyAppSeconds: [String: Double] = [:]
+    @Published private(set) var deviceMinutes: [String: Int] = [:]
+    @Published private(set) var deviceGoalMinutes: Int
 
     private let defaults: UserDefaults
     private var sessionStart: Date?
@@ -13,6 +19,9 @@ final class UsageStore: ObservableObject {
     private enum Key {
         static let install = "czasUzycia.installDate"
         static let active = "czasUzycia.activeSeconds"
+        static let daily = "czasUzycia.dailyAppSeconds"
+        static let device = "czasUzycia.deviceMinutes"
+        static let goal = "czasUzycia.deviceGoalMinutes"
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -25,7 +34,18 @@ final class UsageStore: ObservableObject {
             defaults.set(now, forKey: Key.install)
         }
         activeSeconds = defaults.double(forKey: Key.active)
+        deviceGoalMinutes = defaults.object(forKey: Key.goal) as? Int ?? 240
+        if let data = defaults.data(forKey: Key.daily),
+           let decoded = try? JSONDecoder().decode([String: Double].self, from: data) {
+            dailyAppSeconds = decoded
+        }
+        if let data = defaults.data(forKey: Key.device),
+           let decoded = try? JSONDecoder().decode([String: Int].self, from: data) {
+            deviceMinutes = decoded
+        }
     }
+
+    // MARK: Liczniki automatyczne
 
     var totalSeconds: TimeInterval {
         now.timeIntervalSince(installDate)
@@ -33,6 +53,14 @@ final class UsageStore: ObservableObject {
 
     var runningActiveSeconds: TimeInterval {
         activeSeconds + (sessionStart.map { now.timeIntervalSince($0) } ?? 0)
+    }
+
+    var daysSinceInstall: TimeInterval {
+        max(1, totalSeconds / 86_400)
+    }
+
+    var appAvgPerDay: TimeInterval {
+        activeSeconds / daysSinceInstall
     }
 
     func resume() {
@@ -45,7 +73,9 @@ final class UsageStore: ObservableObject {
 
     func pause() {
         if let start = sessionStart {
-            activeSeconds += Date().timeIntervalSince(start)
+            let interval = Date().timeIntervalSince(start)
+            activeSeconds += interval
+            addAppSeconds(interval, from: start)
             sessionStart = nil
         }
         timer?.invalidate()
@@ -57,6 +87,9 @@ final class UsageStore: ObservableObject {
         pause()
         activeSeconds = 0
         installDate = Date()
+        dailyAppSeconds = [:]
+        deviceMinutes = [:]
+        deviceGoalMinutes = 240
         persist()
         objectWillChange.send()
     }
@@ -77,15 +110,182 @@ final class UsageStore: ObservableObject {
 
     private func checkpoint() {
         guard let start = sessionStart else { return }
-        activeSeconds += Date().timeIntervalSince(start)
+        let interval = Date().timeIntervalSince(start)
+        activeSeconds += interval
+        addAppSeconds(interval, from: start)
         sessionStart = Date()
         persist()
+    }
+
+    private func addAppSeconds(_ seconds: TimeInterval, from start: Date) {
+        let calendar = Calendar.current
+        var remaining = seconds
+        var cursor = start
+        while remaining > 0 {
+            guard let endOfDay = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: cursor)) else { break }
+            let slice = min(remaining, endOfDay.timeIntervalSince(cursor))
+            dailyAppSeconds[dayKey(cursor), default: 0] += slice
+            remaining -= slice
+            cursor = endOfDay
+        }
+        if let data = try? JSONEncoder().encode(dailyAppSeconds) {
+            defaults.set(data, forKey: Key.daily)
+        }
     }
 
     private func persist() {
         defaults.set(activeSeconds, forKey: Key.active)
         defaults.set(installDate, forKey: Key.install)
+        if let data = try? JSONEncoder().encode(dailyAppSeconds) {
+            defaults.set(data, forKey: Key.daily)
+        }
     }
+
+    // MARK: Dziennik urządzenia (ręczne wpisy)
+
+    func setDeviceMinutes(_ minutes: Int, for date: Date = Date()) {
+        deviceMinutes[dayKey(date)] = max(0, minutes)
+        persistDevice()
+    }
+
+    func bumpDeviceMinutes(_ delta: Int, for key: String) {
+        let current = deviceMinutes[key] ?? 0
+        deviceMinutes[key] = max(0, current + delta)
+        persistDevice()
+    }
+
+    func setDeviceGoal(_ minutes: Int) {
+        deviceGoalMinutes = max(15, minutes)
+        defaults.set(deviceGoalMinutes, forKey: Key.goal)
+    }
+
+    private func persistDevice() {
+        if let data = try? JSONEncoder().encode(deviceMinutes) {
+            defaults.set(data, forKey: Key.device)
+        }
+    }
+
+    // MARK: Statystyki
+
+    var totalDeviceMinutes: Int {
+        deviceMinutes.values.reduce(0, +)
+    }
+
+    var deviceLoggedDays: Int {
+        deviceMinutes.count
+    }
+
+    var avgDeviceMinutes: Int {
+        deviceLoggedDays == 0 ? 0 : totalDeviceMinutes / deviceLoggedDays
+    }
+
+    func deviceMinutes(on date: Date) -> Int {
+        deviceMinutes[dayKey(date)] ?? 0
+    }
+
+    var deviceBestDay: (key: String, minutes: Int)? {
+        guard let best = deviceMinutes.max(by: { $0.value < $1.value }) else { return nil }
+        return (best.key, best.value)
+    }
+
+    func lastNDays(_ n: Int, from date: Date = Date()) -> [Date] {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: date)
+        return (0..<n).reversed().compactMap { calendar.date(byAdding: .day, value: -$0, to: today) }
+    }
+
+    func deviceSeries(_ n: Int) -> [(date: Date, value: Double)] {
+        lastNDays(n).map { ($0, Double(deviceMinutes(on: $0))) }
+    }
+
+    func appSeries(_ n: Int) -> [(date: Date, value: Double)] {
+        lastNDays(n).map { ($0, dailyAppSeconds[dayKey($0)] ?? 0) }
+    }
+
+    var last7DeviceMinutes: Int {
+        lastNDays(7).reduce(0) { $0 + deviceMinutes(on: $1) }
+    }
+
+    var last7AppSeconds: TimeInterval {
+        lastNDays(7).reduce(0) { $0 + (dailyAppSeconds[dayKey($1)] ?? 0) }
+    }
+
+    var appBestDay: (key: String, seconds: TimeInterval)? {
+        guard let best = dailyAppSeconds.max(by: { $0.value < $1.value }) else { return nil }
+        return (best.key, best.value)
+    }
+
+    static let milestones: [TimeInterval] = [
+        3_600, 21_600, 86_400, 360_000, 1_800_000, 3_600_000, 18_000_000, 36_000_000
+    ]
+
+    var milestoneProgress: (next: TimeInterval, fraction: Double, prev: TimeInterval)? {
+        let current = runningActiveSeconds
+        guard let next = Self.milestones.first(where: { $0 > current }) else { return nil }
+        let prevIndex = Self.milestones.firstIndex(of: next).flatMap { $0 > 0 ? Self.milestones[$0 - 1] : nil } ?? 0
+        let fraction = min(1, max(0, (current - prevIndex) / (next - prevIndex)))
+        return (next, fraction, prevIndex)
+    }
+
+    func summaryText() -> String {
+        var lines: [String] = []
+        lines.append("Raport — Czas użycia (\(dayKey(now)))")
+        lines.append("")
+        lines.append("Aplikacja (automatycznie):")
+        lines.append("• Łącznie: \(longDescription(calendarParts(from: installDate.addingTimeInterval(-activeSeconds), to: installDate)))")
+        lines.append("• Średnio dziennie: \(formatShort(runningActiveSeconds / daysSinceInstall))")
+        lines.append("• Ostatnie 7 dni: \(formatShort(last7AppSeconds))")
+        lines.append("")
+        lines.append("Urządzenie (wpisy ręczne):")
+        lines.append("• Suma: \(totalDeviceMinutes) min (\(formatShort(Double(totalDeviceMinutes) * 60)))")
+        lines.append("• Dni z wpisami: \(deviceLoggedDays)")
+        lines.append("• Średnio: \(avgDeviceMinutes) min/dzień")
+        lines.append("• Ostatnie 7 dni: \(last7DeviceMinutes) min")
+        if let best = deviceBestDay {
+            lines.append("• Rekord: \(best.minutes) min (\(best.key))")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func formatShort(_ interval: TimeInterval) -> String {
+        let p = calendarParts(from: Date(timeIntervalSince1970: 0), to: Date(timeIntervalSince1970: interval))
+        if p.years > 0 { return "\(p.years) lat, \(p.months) mies., \(p.days) dni" }
+        if p.months > 0 { return "\(p.months) mies., \(p.days) dni" }
+        if p.days > 0 { return String(format: "%d dni %02d:%02d", p.days, p.hours, p.minutes) }
+        if p.hours > 0 { return String(format: "%d godz. %02d min", p.hours, p.minutes) }
+        return String(format: "%d min", p.minutes)
+    }
+}
+
+// MARK: - Pomocnicze
+
+let dayKeyFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "yyyy-MM-dd"
+    f.locale = Locale(identifier: "en_US_POSIX")
+    return f
+}()
+
+let weekdayFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "EEEEE"
+    f.locale = Locale(identifier: "pl_PL")
+    return f
+}()
+
+let prettyDateFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "d MMM yyyy"
+    f.locale = Locale(identifier: "pl_PL")
+    return f
+}()
+
+func dayKey(_ date: Date) -> String {
+    dayKeyFormatter.string(from: date)
+}
+
+func dateFromKey(_ key: String) -> Date? {
+    dayKeyFormatter.date(from: key)
 }
 
 struct DurationParts {
@@ -145,6 +345,26 @@ func longDescription(_ p: DurationParts) -> String {
     return items.joined(separator: ", ")
 }
 
+// MARK: - Widoki wspólne
+
+struct CardBackground: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(Color(UIColor.secondarySystemBackground))
+            )
+    }
+}
+
+extension View {
+    func card() -> some View {
+        modifier(CardBackground())
+    }
+}
+
 struct TotalCell: View {
     let value: Int
     let label: String
@@ -200,66 +420,430 @@ struct UsageCard: View {
                 .font(.footnote)
                 .foregroundColor(.secondary)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 16)
-                .fill(Color(UIColor.secondarySystemBackground))
-        )
+        .card()
     }
 }
+
+struct MiniBarChart: View {
+    let values: [Double]
+    let labels: [String]
+    var valueFormat: (Double) -> String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            GeometryReader { geo in
+                let maxV = max(values.max() ?? 1, 1)
+                HStack(alignment: .bottom, spacing: 4) {
+                    ForEach(values.indices, id: \.self) { i in
+                        VStack(spacing: 2) {
+                            Spacer(minLength: 0)
+                            if values[i] > 0 {
+                                Text(valueFormat(values[i]))
+                                    .font(.system(size: 8))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.5)
+                            }
+                            RoundedRectangle(cornerRadius: 3)
+                                .fill(Color.accentColor.opacity(0.8))
+                                .frame(height: max(3, geo.size.height * CGFloat(values[i] / maxV)))
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            .frame(height: 120)
+            HStack(spacing: 4) {
+                ForEach(labels.indices, id: \.self) { i in
+                    Text(labels[i])
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+        }
+    }
+}
+
+struct QuickStat: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        VStack(spacing: 2) {
+            Text(value)
+                .font(.subheadline.monospacedDigit().weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+            Text(label)
+                .font(.caption2)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+struct QuickStatRow: View {
+    let stats: [(label: String, value: String)]
+
+    var body: some View {
+        HStack(spacing: 12) {
+            ForEach(stats.indices, id: \.self) { i in
+                QuickStat(label: stats[i].label, value: stats[i].value)
+            }
+        }
+    }
+}
+
+// MARK: - Zakładka 1: Liczniki
+
+struct CountersTab: View {
+    @EnvironmentObject var store: UsageStore
+    @State private var confirmReset = false
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                UsageCard(
+                    title: "Od pierwszego uruchomienia",
+                    icon: "clock.badge.checkmark",
+                    interval: store.totalSeconds,
+                    note: "Licznik działa w nieskończoność od pierwszego uruchomienia aplikacji i zapisuje się w pamięci urządzenia."
+                )
+                UsageCard(
+                    title: "Aktywne używanie tej aplikacji",
+                    icon: "hand.tap",
+                    interval: store.runningActiveSeconds,
+                    note: "Liczony jest tylko czas, gdy aplikacja jest widoczna na ekranie."
+                )
+                milestoneCard
+                infoCard
+            }
+            .padding()
+        }
+        .navigationTitle("Liczniki")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button("Reset") { confirmReset = true }
+            }
+        }
+        .confirmationDialog("Zresetować wszystkie dane?", isPresented: $confirmReset, titleVisibility: .visible) {
+            Button("Resetuj wszystko", role: .destructive) { store.resetAll() }
+        } message: {
+            Text("Usunie to liczniki, dziennik urządzenia i historię. Tej operacji nie można cofnąć.")
+        }
+    }
+
+    private var milestoneCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Następny kamień milowy", systemImage: "flag.checkered")
+                .font(.headline)
+            if let m = store.milestoneProgress {
+                ProgressView(value: m.fraction)
+                    .progressViewStyle(.linear)
+                Text("\(formatMilestone(m.prev)) → \(formatMilestone(m.next))")
+                    .font(.footnote.monospacedDigit())
+                    .foregroundColor(.secondary)
+            } else {
+                Text("Osiągnąłeś wszystkie kamienie milowe. Niesamowite!")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            }
+        }
+        .card()
+    }
+
+    private var infoCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("O pozostałych aplikacjach", systemImage: "info.circle")
+                .font(.headline)
+            Text("iOS nie pozwala zwykłej aplikacji śledzić innych aplikacji. Pełne statystyki całego urządzenia wymagają frameworka Screen Time (Xcode na Macu + uprawnienie Apple). Do tego służy zakładka Dziennik — wpisuj tam sumę z Ustawień → Czas przed ekranem.")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+        }
+        .card()
+    }
+
+    private func formatMilestone(_ seconds: TimeInterval) -> String {
+        if seconds >= 86_400 {
+            return String(format: "%.0f dni", seconds / 86_400)
+        } else if seconds >= 3_600 {
+            return String(format: "%.0f h", seconds / 3_600)
+        }
+        return String(format: "%.0f min", seconds / 60)
+    }
+}
+
+// MARK: - Zakładka 2: Dziennik urządzenia
+
+struct DiaryTab: View {
+    @EnvironmentObject var store: UsageStore
+    @State private var minutesText = ""
+    @State private var showSaved = false
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                todayCard
+                goalCard
+                chartCard
+                statsCard
+                historyCard
+            }
+            .padding()
+        }
+        .navigationTitle("Dziennik urządzenia")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if minutesText.isEmpty {
+                minutesText = "\(store.deviceMinutes(on: Date()))"
+            }
+        }
+        .alert("Zapisano ✓", isPresented: $showSaved) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text("Wpis na dziś został zaktualizowany.")
+        }
+    }
+
+    private var todayCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Dzisiejszy czas przed ekranem", systemImage: "iphone.gen3")
+                .font(.headline)
+            Text("Odczytaj wartość z Ustawienia → Czas przed ekranem i wpisz liczbę minut.")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+            HStack(spacing: 12) {
+                TextField("minuty", text: $minutesText)
+                    .keyboardType(.numberPad)
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 120)
+                Button {
+                    saveToday()
+                } label: {
+                    Label("Zapisz", systemImage: "square.and.arrow.down")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .card()
+    }
+
+    private var goalCard: some View {
+        let today = store.deviceMinutes(on: Date())
+        let goal = store.deviceGoalMinutes
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Dzienny cel", systemImage: "target")
+                    .font(.headline)
+                Spacer()
+                Stepper("\(goal) min", onIncrement: {
+                    store.setDeviceGoal(goal + 15)
+                }, onDecrement: {
+                    store.setDeviceGoal(max(15, goal - 15))
+                })
+                .font(.subheadline.monospacedDigit())
+            }
+            ProgressView(value: Double(min(today, goal)), total: Double(goal))
+                .progressViewStyle(.linear)
+            Text("Dziś: \(today) min z \(goal) min celu")
+                .font(.footnote)
+                .foregroundColor(today > goal ? Color.orange : .secondary)
+        }
+        .card()
+    }
+
+    private var chartCard: some View {
+        let series = store.deviceSeries(14)
+        return VStack(alignment: .leading, spacing: 10) {
+            Label("Ostatnie 14 dni (minuty)", systemImage: "chart.bar")
+                .font(.headline)
+            MiniBarChart(
+                values: series.map { $0.value },
+                labels: series.map { weekdayFormatter.string(from: $0.date) },
+                valueFormat: { String(Int($0)) }
+            )
+        }
+        .card()
+    }
+
+    private var statsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Podsumowanie", systemImage: "sum")
+                .font(.headline)
+            TotalsGrid(interval: Double(store.totalDeviceMinutes) * 60)
+            QuickStatRow(stats: [
+                ("średnio / dzień", "\(store.avgDeviceMinutes) min"),
+                ("ostatnie 7 dni", "\(store.last7DeviceMinutes) min"),
+                ("rekord", store.deviceBestDay.map { "\($0.minutes) min" } ?? "—")
+            ])
+        }
+        .card()
+    }
+
+    private var historyCard: some View {
+        let entries = store.deviceMinutes.sorted { $0.key > $1.key }.prefix(30)
+        return VStack(alignment: .leading, spacing: 8) {
+            Label("Historia (ostatnie 30 wpisów)", systemImage: "clock.arrow.circlepath")
+                .font(.headline)
+            if entries.isEmpty {
+                Text("Brak wpisów. Zapisz pierwszy dzień powyżej.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(Array(entries), id: \.key) { entry in
+                    HStack {
+                        Text(dateFromKey(entry.key).map { prettyDateFormatter.string(from: $0) } ?? entry.key)
+                            .font(.subheadline)
+                        Spacer()
+                        Button {
+                            store.bumpDeviceMinutes(-15, for: entry.key)
+                        } label: {
+                            Image(systemName: "minus.circle.fill")
+                        }
+                        .buttonStyle(.borderless)
+                        Text("\(entry.value) min")
+                            .font(.subheadline.monospacedDigit().weight(.semibold))
+                            .frame(minWidth: 70)
+                        Button {
+                            store.bumpDeviceMinutes(15, for: entry.key)
+                        } label: {
+                            Image(systemName: "plus.circle.fill")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    Divider()
+                }
+            }
+        }
+        .card()
+    }
+
+    private func saveToday() {
+        let minutes = Int(minutesText.trimmingCharacters(in: .whitespaces)) ?? 0
+        store.setDeviceMinutes(minutes)
+        showSaved = true
+    }
+}
+
+// MARK: - Zakładka 3: Statystyki aplikacji
+
+struct StatsTab: View {
+    @EnvironmentObject var store: UsageStore
+    @State private var copied = false
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Aplikacja — suma aktywna", systemImage: "timer")
+                        .font(.headline)
+                    TotalsGrid(interval: store.runningActiveSeconds)
+                }
+                .card()
+                chartCard
+                quickStatsCard
+                copyCard
+            }
+            .padding()
+        }
+        .navigationTitle("Statystyki")
+        .navigationBarTitleDisplayMode(.inline)
+        .alert("Skopiowano ✓", isPresented: $copied) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text("Podsumowanie znajduje się teraz w schowku.")
+        }
+    }
+
+    private var chartCard: some View {
+        let series = store.appSeries(14)
+        return VStack(alignment: .leading, spacing: 10) {
+            Label("Ostatnie 14 dni (godziny)", systemImage: "chart.bar")
+                .font(.headline)
+            MiniBarChart(
+                values: series.map { $0.value / 3_600 },
+                labels: series.map { weekdayFormatter.string(from: $0.date) },
+                valueFormat: { String(format: "%.1f", $0) }
+            )
+        }
+        .card()
+    }
+
+    private var quickStatsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Podsumowanie", systemImage: "sum")
+                .font(.headline)
+            QuickStatRow(stats: [
+                ("średnio / dzień", formatShort(store.appAvgPerDay)),
+                ("ostatnie 7 dni", formatShort(store.last7AppSeconds)),
+                ("rekord", store.appBestDay.map { formatShort($0.seconds) } ?? "—")
+            ])
+        }
+        .card()
+    }
+
+    private var copyCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Udostępnij", systemImage: "doc.on.doc")
+                .font(.headline)
+            Button {
+                UIPasteboard.general.string = store.summaryText()
+                copied = true
+            } label: {
+                Label("Kopiuj podsumowanie", systemImage: "doc.on.doc.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .card()
+    }
+
+    private func formatShort(_ interval: TimeInterval) -> String {
+        let p = calendarParts(from: Date(timeIntervalSince1970: 0), to: Date(timeIntervalSince1970: interval))
+        if p.days > 0 { return String(format: "%d d %02d:%02d", p.days, p.hours, p.minutes) }
+        if p.hours > 0 { return String(format: "%d h %02d min", p.hours, p.minutes) }
+        return String(format: "%d min", p.minutes)
+    }
+}
+
+// MARK: - Root
 
 struct ContentView: View {
     @StateObject private var store = UsageStore()
     @Environment(\.scenePhase) private var scenePhase
-    @State private var confirmReset = false
 
     var body: some View {
-        NavigationView {
-            ScrollView {
-                VStack(spacing: 16) {
-                    UsageCard(
-                        title: "Od pierwszego uruchomienia",
-                        icon: "clock.badge.checkmark",
-                        interval: store.totalSeconds,
-                        note: "Licznik działa w nieskończoność od momentu pierwszego uruchomienia aplikacji i zapisuje się w pamięci urządzenia."
-                    )
-                    UsageCard(
-                        title: "Aktywne używanie tej aplikacji",
-                        icon: "hand.tap",
-                        interval: store.runningActiveSeconds,
-                        note: "Liczony jest tylko czas, gdy aplikacja jest widoczna na ekranie. Czas w tle nie jest doliczany."
-                    )
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("O pozostałych aplikacjach", systemImage: "info.circle")
-                            .font(.headline)
-                        Text("iOS nie pozwala zwykłej aplikacji śledzić innych aplikacji. Pełne statystyki całego urządzenia są dostępne tylko przez framework Screen Time i wymagają specjalnego uprawnienia Apple.")
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(16)
-                    .background(
-                        RoundedRectangle(cornerRadius: 16)
-                            .fill(Color(UIColor.secondarySystemBackground))
-                    )
-                }
-                .padding()
+        TabView {
+            NavigationView {
+                CountersTab()
             }
-            .navigationTitle("Czas użycia")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Reset") { confirmReset = true }
-                }
+            .navigationViewStyle(.stack)
+            .tabItem {
+                Label("Liczniki", systemImage: "timer")
             }
-            .confirmationDialog("Zresetować wszystkie liczniki?", isPresented: $confirmReset, titleVisibility: .visible) {
-                Button("Resetuj", role: .destructive) { store.resetAll() }
-            } message: {
-                Text("Liczniki zaczną liczyć od nowa. Tej operacji nie można cofnąć.")
+
+            NavigationView {
+                DiaryTab()
+            }
+            .navigationViewStyle(.stack)
+            .tabItem {
+                Label("Dziennik", systemImage: "square.and.pencil")
+            }
+
+            NavigationView {
+                StatsTab()
+            }
+            .navigationViewStyle(.stack)
+            .tabItem {
+                Label("Statystyki", systemImage: "chart.bar")
             }
         }
-        .navigationViewStyle(.stack)
+        .environmentObject(store)
         .onAppear { store.resume() }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
